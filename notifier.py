@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import queue
 import threading
+import time
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
@@ -25,6 +26,8 @@ except Exception:  # pragma: no cover - optional runtime backend
     plyer_notification = None
 
 load_dotenv()
+
+NTFY_TOPIC = "bhargav-parking-live"
 
 
 @dataclass
@@ -45,6 +48,8 @@ class NotificationHandler:
         self,
         telegram_token: str | None = None,
         telegram_chat_id: str | None = None,
+        ntfy_topic: str | None = None,
+        min_interval: float = 5.0,
         enabled: bool = True,
         max_log_entries: int = 100,
     ) -> None:
@@ -55,6 +60,11 @@ class NotificationHandler:
         self.telegram_chat_id = (
             telegram_chat_id if telegram_chat_id is not None else os.getenv("TELEGRAM_CHAT_ID", "")
         ).strip()
+        self.ntfy_topic = (
+            ntfy_topic if ntfy_topic is not None else os.getenv("NTFY_TOPIC", NTFY_TOPIC)
+        ).strip()
+        self.min_interval = max(0.0, float(min_interval))
+        self._last_ntfy_sent: float = 0.0
         self.enabled = enabled
 
         self._queue: queue.Queue[tuple[str, str, str]] = queue.Queue()
@@ -69,12 +79,85 @@ class NotificationHandler:
         enabled: bool,
         telegram_token: str = "",
         telegram_chat_id: str = "",
+        ntfy_topic: str | None = None,
     ) -> None:
         """Update notification settings dynamically from the UI."""
         with self._lock:
             self.enabled = enabled
             self.telegram_token = telegram_token.strip()
             self.telegram_chat_id = telegram_chat_id.strip()
+            if ntfy_topic is not None:
+                self.ntfy_topic = ntfy_topic.strip() or NTFY_TOPIC
+
+    @staticmethod
+    def recommend_nearby_spots(
+        free_slots: Sequence[str],
+        slot_centroids: dict[str, tuple[float, float]] | None = None,
+        top_k: int = 4,
+    ) -> list[str]:
+        """Sort free slots by proximity to entrance (nearest coordinates or lowest bay ID)."""
+        if not free_slots:
+            return []
+
+        def _sort_key(sid: str) -> tuple[float, int, str]:
+            num_id = int(sid) if sid.isdigit() else 999999
+            if slot_centroids and sid in slot_centroids:
+                cx, cy = slot_centroids[sid]
+                dist = (cx * cx + cy * cy) ** 0.5
+                return (dist, num_id, sid)
+            return (float(num_id), num_id, sid)
+
+        return sorted(free_slots, key=_sort_key)[:top_k]
+
+    def send_phone_alert(
+        self,
+        topic: str,
+        title: str,
+        message: str,
+        force: bool = False,
+    ) -> bool:
+        """
+        Send an asynchronous push notification via `ntfy.sh` on a daemon thread,
+        enforcing a `min_interval` (5s) cooldown unless `force=True`.
+        """
+        clean_topic = topic.strip()
+        if not clean_topic:
+            return False
+
+        now = time.monotonic()
+        with self._lock:
+            if not self.enabled and not force:
+                return False
+            if not force and (now - self._last_ntfy_sent) < self.min_interval:
+                return False
+            self._last_ntfy_sent = now
+
+        def _post() -> None:
+            status = "Sent"
+            try:
+                resp = requests.post(
+                    f"https://ntfy.sh/{clean_topic}",
+                    data=message.encode("utf-8"),
+                    headers={"Title": title, "Priority": "high", "Tags": "car,parking"},
+                    timeout=5,
+                )
+                if not resp.ok:
+                    status = f"Failed ({resp.status_code})"
+            except requests.RequestException:
+                status = "Failed (Network)"
+
+            event = NotificationEvent(
+                timestamp=datetime.now().strftime("%H:%M:%S"),
+                event_type="UPDATE",
+                channel="ntfy.sh",
+                message=f"{title}: {message}",
+                status=status,
+            )
+            with self._lock:
+                self._events.append(event)
+
+        threading.Thread(target=_post, daemon=True, name="NtfyPush").start()
+        return True
 
     def get_events(self) -> list[NotificationEvent]:
         """Return a snapshot of recent notification events (newest first)."""
@@ -87,16 +170,40 @@ class NotificationHandler:
             self._events.clear()
 
     def notify_spots_freed(
-        self, freed_ids: Sequence[str], total_free: int, total_slots: int
+        self,
+        freed_ids: Sequence[str],
+        total_free: int,
+        total_slots: int,
+        all_free_ids: Sequence[str] | None = None,
+        slot_centroids: dict[str, tuple[float, float]] | None = None,
+        send_phone: bool = True,
     ) -> str:
-        """Queue a single or multi-spot freed alert without blocking and return the message."""
+        """Queue freed-spot alert and optionally push top-3 nearby empty bays via ntfy.sh."""
         if not freed_ids:
             return ""
-        formatted = ", ".join(f"#{sid}" for sid in freed_ids)
-        verb = "is" if len(freed_ids) == 1 else "are"
-        message = f"Spot {formatted} {verb} now FREE | Total Free: {total_free}/{total_slots}"
-        self._enqueue("UPDATE", "Parking Spot Freed", message)
-        return message
+        freed_str = ", ".join(f"#{sid}" for sid in freed_ids)
+        pool = all_free_ids if all_free_ids is not None else freed_ids
+        nearby = self.recommend_nearby_spots(pool, slot_centroids=slot_centroids, top_k=3)
+        nearby_str = ", ".join(f"#{sid}" for sid in nearby)
+
+        if send_phone:
+            phone_msg = (
+                f"Newly Freed: {freed_str} | "
+                f"Recommended Nearby Empty Bays: {nearby_str} ({total_free}/{total_slots} Free)"
+            )
+            self.send_phone_alert(self.ntfy_topic, "Parking Spot Available!", phone_msg)
+
+        # Keep toast & log concise (at most 2 IDs + count if more)
+        if len(freed_ids) == 1:
+            short_freed = f"Spot #{freed_ids[0]}"
+        elif len(freed_ids) <= 2:
+            short_freed = f"Spots #{freed_ids[0]}, #{freed_ids[1]}"
+        else:
+            short_freed = f"Spots #{freed_ids[0]}, #{freed_ids[1]} +{len(freed_ids) - 2}"
+
+        toast_msg = f"{short_freed} freed · Nearby: {nearby_str} ({total_free}/{total_slots} Free)"
+        self._enqueue("UPDATE", "Parking Spot Available!", toast_msg)
+        return toast_msg
 
     def notify_spot_freed(self, spot_id: str, total_free: int, total_slots: int) -> str:
         """Queue a specific spot-freed alert without blocking."""
